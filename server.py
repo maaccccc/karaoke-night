@@ -43,6 +43,8 @@ try:
 except Exception:
     yt_dlp = None
 _ydl_sem = threading.BoundedSemaphore(3)        # at most 3 yt-dlp lookups at once
+import concurrent.futures as _cf0
+_srch_pool = _cf0.ThreadPoolExecutor(max_workers=4)
 SEARCH_COOL = {'ytm': 0.0, 'ytdlp': 0.0}; SEARCH_COOL_SECS = 120
 SEARCH_LAST = {'used': None}                    # which backend answered last (shown on the status page)
 
@@ -54,24 +56,39 @@ def _ydl(extra=None):
 _JUNK = re.compile(r'\s*[\(\[][^\)\]]*(?:official|lyric|audio|video|visuali[sz]er|\bhd\b|\bhq\b|\b4k\b|\bmv\b)[^\)\]]*[\)\]]', re.I)
 _NOT_SONG = re.compile(r'karaoke|instrumental|reaction|tutorial|lesson|slowed|sped up|nightcore|8d audio|\b\d+ ?hours?\b|full album|playlist|\blive\b|\bcover\b', re.I)
 
+# The lyrics are timed to the AUDIO recording. An official music video usually has an intro, a skit or an outro the audio does not, so the
+# words drift away from the sound. So the backup search wants audio uploads: 'Artist - Topic' channels (YouTube's own audio-only uploads),
+# then titles marked audio / lyrics. Official music videos are used only if no audio upload exists at all.
+_VIDEO_TAG = re.compile(r'official\s+(?:music\s+)?video|music video|\bm/?v\b|official mv|video oficial|clip officiel|videoclip|official clip|performance video|dance practice|behind the scenes|teaser|trailer|short film', re.I)
+_AUDIO_TAG = re.compile(r'\baudio\b|\blyrics?\b|lyric video|visuali[sz]er|full song', re.I)
+
+def _audio_rank(title, chan):
+    """0 = 'Artist - Topic' audio upload, 1 = title says audio / lyrics, 2 = unmarked (often the official video), 3 = says it is a video."""
+    if chan.endswith(' - Topic'): return 0
+    if _VIDEO_TAG.search(title): return 3
+    return 1 if _AUDIO_TAG.search(title) else 2
+
 def _songs_from_videos(ents, q):
-    """Turn plain YouTube video results into song results (title, artist, length). Official 'Artist - Topic' uploads are the cleanest
-    (title and artist are exact) so they go first; otherwise 'Artist - Song (Official Video)' style titles are split and tidied."""
-    out, seen = [], set()
-    for e in ents:
+    """Turn plain YouTube video results into song results (title, artist, length), audio uploads first. Official 'Artist - Topic' uploads
+    are the cleanest (title and artist are exact); otherwise 'Artist - Song (Official Audio)' style titles are split and tidied."""
+    rows = []
+    for i, e in enumerate(ents):
         t, chan, dur = e.get('title') or '', e.get('channel') or e.get('uploader') or '', int(e.get('duration') or 0)
         if not (60 <= dur <= 900): continue                         # live streams, shorts and long mixes are not songs
         if _NOT_SONG.search(t) and not _NOT_SONG.search(q): continue
-        topic = chan.endswith(' - Topic')
+        topic = chan.endswith(' - Topic'); rank = _audio_rank(t, chan)
         if topic: artist, title = chan[:-8].strip(), t
         elif ' - ' in t: artist, title = [x.strip() for x in t.split(' - ', 1)]
         else: artist, title = re.sub(r'VEVO$', '', chan, flags=re.I).strip(), t
         title = _JUNK.sub('', title).strip()
-        key = (norm(title), norm(artist))
-        if not title or key in seen: continue
-        seen.add(key)
-        out.append((not topic, {'videoId': e['id'], 'title': title[:200], 'artists': [{'name': artist[:80]}], 'duration_seconds': dur}))
-    out.sort(key=lambda x: x[0])                                    # stable: Topic uploads first, the rest keep YouTube's order
+        if not title: continue
+        rows.append((rank, i, (norm(title), norm(artist)), {'videoId': e['id'], 'title': title[:200], 'artists': [{'name': artist[:80]}], 'duration_seconds': dur}))
+    rows.sort(key=lambda x: (x[0], x[1]))                           # best audio first; within a rank, YouTube's own order
+    out, seen = [], set()
+    for rank, _i, key, r in rows:                                   # the same song from several uploads: keep the best one
+        if key in seen: continue
+        seen.add(key); out.append((rank, r))
+    if any(x[0] <= 1 for x in out): out = [x for x in out if x[0] <= 1]       # audio uploads exist: leave the unmarked / video ones out
     return [x[1] for x in out]
 
 def _search_ytm(q, kind, limit):
@@ -80,10 +97,21 @@ def _search_ytm(q, kind, limit):
 
 def _search_ytdlp(q, kind, limit):
     if not yt_dlp: raise RuntimeError('yt-dlp is not installed (pip install yt-dlp)')
-    n = min(40, limit * 2) if kind == 'songs' else limit
-    with _ydl_sem, _ydl({'extract_flat': True}) as ydl:
-        info = ydl.extract_info('ytsearch%d:%s' % (n, ' '.join(q.split())), download=False)
-    ents = [e for e in ((info or {}).get('entries') or []) if e and re.fullmatch(r'[A-Za-z0-9_-]{11}', e.get('id') or '')]
+    n = min(30, limit * 2) if kind == 'songs' else limit
+    qq = ' '.join(q.split())
+    def one(text):
+        with _ydl_sem, _ydl({'extract_flat': True}) as ydl:
+            return (ydl.extract_info('ytsearch%d:%s' % (n, text), download=False) or {}).get('entries') or []
+    if kind == 'songs':           # ask for audio uploads: "<song> topic" finds the 'Artist - Topic' channel, "<song> official audio" the labelled ones
+        fs = [_srch_pool.submit(one, qq + ' topic'), _srch_pool.submit(one, qq + ' official audio')]
+        raw, err = [], None
+        for f in fs:
+            try: raw += f.result(timeout=25)
+            except Exception as e: err = e
+        if not raw and err: raise err
+    else:
+        raw = one(qq)
+    ents = [e for e in raw if e and re.fullmatch(r'[A-Za-z0-9_-]{11}', e.get('id') or '')]
     if kind == 'videos':          # same shape ytmusicapi gives for video results, which is what rank_karaoke reads
         return [{'videoId': e['id'], 'title': e.get('title') or '', 'duration_seconds': int(e.get('duration') or 0),
                  'artists': [{'name': e.get('channel') or e.get('uploader') or ''}]} for e in ents][:limit]
@@ -112,7 +140,11 @@ def yt_search(q, kind='songs', limit=15):
 
 def search_songs(q):
     out = []
-    for r in yt_search(q, 'songs', 15):
+    rows = yt_search(q, 'songs', 15)
+    # YouTube Music marks each result: ATV = the audio track, OMV = the official music video, UGC = a user upload. Only audio tracks match the
+    # lyrics' timing reliably, so the others go last (stable sort; results without the field, such as the backup search's, stay as they are).
+    rows = sorted(rows, key=lambda r: r.get('videoType') not in (None, 'MUSIC_VIDEO_TYPE_ATV'))
+    for r in rows:
         if not r.get('videoId'):
             continue
         out.append({'videoId': r['videoId'], 'title': r['title'],
