@@ -4,7 +4,10 @@ Run: pip install -r requirements.txt && python server.py
 import base64, gzip, hashlib, hmac, ipaddress, json, os, queue as _queue, random, re, threading, time, urllib.request, urllib.parse, urllib.error
 from collections import deque
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from ytmusicapi import YTMusic
+try:
+    from ytmusicapi import YTMusic
+except Exception:           # ytmusicapi missing or broken: search falls back to yt-dlp
+    YTMusic = None
 from wordfilter import is_blocked
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -13,13 +16,16 @@ OAUTH_FILE = os.path.join(HERE, 'oauth.json')
 UA = 'KaraokeNight/1.0 (private party app)'
 MIME = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css'}
 
-yt = YTMusic()   # searching needs no login
+try:
+    yt = YTMusic() if YTMusic else None   # searching needs no login
+except Exception as _e:
+    print('[search] ytmusicapi could not start:', _e, flush=True); yt = None
 _auth = None
 
 def authed():
     """Logged-in client, only needed for saving playlists. Created on first use."""
     global _auth
-    if _auth is None and os.path.exists(OAUTH_FILE):
+    if _auth is None and YTMusic and os.path.exists(OAUTH_FILE):
         cid, secret = os.getenv('YTM_CLIENT_ID'), os.getenv('YTM_CLIENT_SECRET')
         if cid and secret:   # newer ytmusicapi versions need your own Google OAuth client
             from ytmusicapi.auth.oauth import OAuthCredentials
@@ -28,9 +34,85 @@ def authed():
             _auth = YTMusic(OAUTH_FILE)
     return _auth
 
+# ---- song search with a backup. ytmusicapi is unofficial and breaks when YouTube changes things, so every search goes through
+# yt_search(): ytmusicapi first, then yt-dlp (pip install yt-dlp) if that fails. yt-dlp is only used for METADATA (search results and
+# captions): nothing is ever downloaded and the music still plays through YouTube's embedded player. A backend that just failed is
+# skipped for SEARCH_COOL_SECS, so searches do not wait on a dead one.
+try:
+    import yt_dlp
+except Exception:
+    yt_dlp = None
+_ydl_sem = threading.BoundedSemaphore(3)        # at most 3 yt-dlp lookups at once
+SEARCH_COOL = {'ytm': 0.0, 'ytdlp': 0.0}; SEARCH_COOL_SECS = 120
+SEARCH_LAST = {'used': None}                    # which backend answered last (shown on the status page)
+
+def _ydl(extra=None):
+    o = {'quiet': True, 'no_warnings': True, 'skip_download': True, 'noplaylist': True, 'socket_timeout': 10, 'retries': 1}
+    o.update(extra or {})
+    return yt_dlp.YoutubeDL(o)
+
+_JUNK = re.compile(r'\s*[\(\[][^\)\]]*(?:official|lyric|audio|video|visuali[sz]er|\bhd\b|\bhq\b|\b4k\b|\bmv\b)[^\)\]]*[\)\]]', re.I)
+_NOT_SONG = re.compile(r'karaoke|instrumental|reaction|tutorial|lesson|slowed|sped up|nightcore|8d audio|\b\d+ ?hours?\b|full album|playlist|\blive\b|\bcover\b', re.I)
+
+def _songs_from_videos(ents, q):
+    """Turn plain YouTube video results into song results (title, artist, length). Official 'Artist - Topic' uploads are the cleanest
+    (title and artist are exact) so they go first; otherwise 'Artist - Song (Official Video)' style titles are split and tidied."""
+    out, seen = [], set()
+    for e in ents:
+        t, chan, dur = e.get('title') or '', e.get('channel') or e.get('uploader') or '', int(e.get('duration') or 0)
+        if not (60 <= dur <= 900): continue                         # live streams, shorts and long mixes are not songs
+        if _NOT_SONG.search(t) and not _NOT_SONG.search(q): continue
+        topic = chan.endswith(' - Topic')
+        if topic: artist, title = chan[:-8].strip(), t
+        elif ' - ' in t: artist, title = [x.strip() for x in t.split(' - ', 1)]
+        else: artist, title = re.sub(r'VEVO$', '', chan, flags=re.I).strip(), t
+        title = _JUNK.sub('', title).strip()
+        key = (norm(title), norm(artist))
+        if not title or key in seen: continue
+        seen.add(key)
+        out.append((not topic, {'videoId': e['id'], 'title': title[:200], 'artists': [{'name': artist[:80]}], 'duration_seconds': dur}))
+    out.sort(key=lambda x: x[0])                                    # stable: Topic uploads first, the rest keep YouTube's order
+    return [x[1] for x in out]
+
+def _search_ytm(q, kind, limit):
+    if yt is None: raise RuntimeError('ytmusicapi is not available')
+    return yt.search(q, filter=kind, limit=limit)
+
+def _search_ytdlp(q, kind, limit):
+    if not yt_dlp: raise RuntimeError('yt-dlp is not installed (pip install yt-dlp)')
+    n = min(40, limit * 2) if kind == 'songs' else limit
+    with _ydl_sem, _ydl({'extract_flat': True}) as ydl:
+        info = ydl.extract_info('ytsearch%d:%s' % (n, ' '.join(q.split())), download=False)
+    ents = [e for e in ((info or {}).get('entries') or []) if e and re.fullmatch(r'[A-Za-z0-9_-]{11}', e.get('id') or '')]
+    if kind == 'videos':          # same shape ytmusicapi gives for video results, which is what rank_karaoke reads
+        return [{'videoId': e['id'], 'title': e.get('title') or '', 'duration_seconds': int(e.get('duration') or 0),
+                 'artists': [{'name': e.get('channel') or e.get('uploader') or ''}]} for e in ents][:limit]
+    return _songs_from_videos(ents, q)[:limit]
+
+def yt_search(q, kind='songs', limit=15):
+    """Search with ytmusicapi, then yt-dlp. Both give ytmusicapi-shaped results. An empty answer is tried on the next backend too
+    (a broken ytmusicapi often returns nothing instead of raising). Raises only if every backend that was tried raised."""
+    backs = [('ytm', _search_ytm), ('ytdlp', _search_ytdlp)]
+    now = time.time()
+    ready = [b for b in backs if SEARCH_COOL[b[0]] <= now] or backs     # if all are cooling down, try them anyway
+    err, empty = None, False
+    for name, fn in ready:
+        try:
+            res = fn(q, kind, limit)
+        except Exception as e:
+            err = e; SEARCH_COOL[name] = time.time() + SEARCH_COOL_SECS
+            print('[search] %s failed, skipping it for %ds: %s' % (name, SEARCH_COOL_SECS, str(e)[:200]), flush=True)
+            continue
+        if res:
+            SEARCH_COOL[name] = 0.0; SEARCH_LAST['used'] = name
+            return res
+        empty = True
+    if empty: return []
+    raise err or RuntimeError('no search backend available')
+
 def search_songs(q):
     out = []
-    for r in yt.search(q, filter='songs', limit=15):
+    for r in yt_search(q, 'songs', 15):
         if not r.get('videoId'):
             continue
         out.append({'videoId': r['videoId'], 'title': r['title'],
@@ -184,6 +266,64 @@ def lyric_versions(title, artist, duration):
     return [{'id': x['id'], 'title': x.get('trackName') or '', 'artist': x.get('artistName') or '',
              'duration': x.get('duration') or 0, 'diff': (x.get('duration') or 0) - duration} for x in ranked[:8]]
 
+# ---- backup lyrics: the playing video's OWN captions (yt-dlp, metadata only). Only used when LRCLIB has nothing (or is down).
+# Captions are timed to that exact video, so they line up with no shift; the catch is that many karaoke uploads have none and
+# automatic captions of music can be rough. Saved in lyrics_cache.json like LRCLIB lyrics.
+CAP = {}                                         # video id -> time of a lookup that found nothing (do not retry for 10 minutes)
+def _lrc_stamp(ms):
+    s = max(0, ms) / 1000.0
+    return '[%02d:%05.2f]' % (int(s // 60), s % 60)
+
+def _pick_caption(info):
+    """(language, formats, is_automatic): uploaded subtitles first (English if there is one), else the original-language automatic captions."""
+    subs = {k: v for k, v in (info.get('subtitles') or {}).items() if k != 'live_chat' and v}
+    if subs:
+        key = next((k for k in subs if k == 'en' or k.startswith('en-')), None) or next(iter(subs))
+        return key, subs[key], False
+    auto = {k: v for k, v in (info.get('automatic_captions') or {}).items() if v}
+    key = next((k for k in auto if k.endswith('-orig')), None) or ('en' if 'en' in auto else None)
+    return (key, auto[key], True) if key else (None, None, True)
+
+def _json3_to_lrc(data):
+    lines, last = [], ''
+    for ev in (data or {}).get('events') or []:
+        segs = ev.get('segs')
+        if not segs or 'tStartMs' not in ev: continue
+        text = re.sub(r'\s+', ' ', ''.join(x.get('utf8', '') for x in segs)).strip()
+        if not text or re.fullmatch(r'[\[\(][^\]\)]*[\]\)]|[\u266a\u266b\s]+', text): continue      # [Music], (applause), notes only
+        if text == last: continue
+        lines.append((int(ev['tStartMs']), text)); last = text
+    lines.sort(key=lambda x: x[0])
+    return '\n'.join(_lrc_stamp(t) + x for t, x in lines) if len(lines) >= 4 else ''
+
+def captions_lrc(vid):
+    """(lrc, video length, None) built from the video's captions, or ('', 0, None) when there are none or yt-dlp is missing."""
+    if not yt_dlp or not re.fullmatch(r'[A-Za-z0-9_-]{6,20}', vid or ''): return '', 0, None
+    k = ('yt', vid, 0)
+    with _lyr_lock: dh = LYR_DISK.get(_dk(k))
+    if dh: return dh[0], dh[1], None
+    if time.time() - CAP.get(vid, 0) < 600: return '', 0, None
+    lrc, dur = '', 0
+    try:
+        with _ydl_sem, _ydl() as ydl:
+            info = ydl.extract_info('https://www.youtube.com/watch?v=' + vid, download=False) or {}
+        dur = int(info.get('duration') or 0)
+        _lang, fmts, _auto = _pick_caption(info)
+        f = next((x for x in fmts or [] if x.get('ext') == 'json3' and x.get('url')), None)
+        if f:
+            req = urllib.request.Request(f['url'], headers={'User-Agent': UA})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                lrc = _json3_to_lrc(json.loads(r.read(3000000).decode('utf-8', 'replace')))
+    except Exception as e:
+        print('[captions] %s failed: %s' % (vid, str(e)[:160]), flush=True)
+        return '', 0, None                                  # a failure is not remembered: try again next time
+    if not lrc:
+        CAP[vid] = time.time()
+        return '', 0, None
+    with _lyr_lock: LYR_DISK[_dk(k)] = [lrc, dur, None, time.time()]
+    _disk_save_soon()
+    return lrc, dur, None
+
 # ---- karaoke (instrumental) versions: the backing-track video that plays instead of the original recording.
 # The LYRICS are always looked up with the ORIGINAL song's title/artist/length (see /api/lyrics). Only the video that
 # plays changes. To keep the lyric timing right, candidates are ranked by how close their length is to the song the
@@ -290,7 +430,7 @@ def find_karaoke(title, artist, duration, fresh=False, why=None):
         if q in tried: continue
         tried.append(q)
         try:
-            res += yt.search(q, filter='videos', limit=20)
+            res += yt_search(q, 'videos', 20)
         except Exception as e:
             errors += 1
             if why is not None: why.append('search failed for "' + q + '": ' + str(e)[:120])
@@ -1474,9 +1614,10 @@ def _probe(url, headers=None, timeout=6):
 def _check_search():
     t = time.time()
     try:
-        ok = bool(yt.search('karaoke', filter='songs', limit=1))
+        ok = bool(yt_search('karaoke', 'songs', 1))
     except Exception:
         ok = False
+    if ok and SEARCH_LAST['used'] == 'ytdlp': return 429, int((time.time() - t) * 1000)     # works, but only through the backup: shown as "slow" below
     return (200 if ok else 0), int((time.time() - t) * 1000)
 def _grade(code, ms, ok_codes=(200,)):
     if code in ok_codes or 200 <= code < 400: return 'slow' if ms > 3000 else 'up'
@@ -1515,6 +1656,9 @@ def status_report(fresh=False):
                     except Exception: code, ms = 0, 15000
                     st = _grade(code, ms)
                     row.update({'status': st, 'ms': ms, 'detail': {'up': 'Working normally.', 'slow': 'Answering slowly or limiting requests.' if code != 0 else 'Very slow.', 'down': ('Not reachable.' if code == 0 else 'Reported an error (HTTP %d).' % code)}[st]})
+                if sid == 'search' and st == 'slow' and SEARCH_LAST['used'] == 'ytdlp':
+                    row.update({'detail': 'The main search (YouTube Music) is failing, so the backup search (yt-dlp) is answering.',
+                                'impact': 'Searching still works, but results can be less exact.'})
                 out.append(row)
         bad = [r for r in out if r['status'] == 'down']
         core = {'lyrics', 'search', 'player'}
@@ -1652,8 +1796,18 @@ class Handler(BaseHTTPRequestHandler):
                 if g('id').isdigit():
                     d = lr_json('https://lrclib.net/api/get/' + g('id')) or {}
                     return self.send_json(200, {'lrc': d.get('syncedLyrics') or '', 'lyricDuration': d.get('duration') or 0, 'id': d.get('id')})
-                lrc, ld, lid = synced_lyrics(g('title'), g('artist'), float(g('duration') or 0))
-                return self.send_json(200, {'lrc': lrc, 'lyricDuration': ld, 'id': lid})
+                busy = False
+                try:
+                    lrc, ld, lid = synced_lyrics(g('title'), g('artist'), float(g('duration') or 0))
+                except LyricsBusy:
+                    if not g('v'): raise
+                    lrc, ld, lid, busy = '', 0, None, True
+                src = 'lrclib'
+                if not lrc and g('v'):          # LRCLIB has nothing (or is down): try the playing video's own captions
+                    lrc, ld, lid = captions_lrc(g('v'))
+                    src = 'captions'
+                    if not lrc and busy: raise LyricsBusy('The lyrics service is busy right now')
+                return self.send_json(200, {'lrc': lrc, 'lyricDuration': ld, 'id': lid, 'source': src if lrc else ''})
         except Exception as e:
             return self.send_json(502, {'error': str(e)})
         return self.serve_static(u)

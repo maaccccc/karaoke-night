@@ -53,11 +53,12 @@ async function loadAndRun() {
   stopPreview();      // a search preview must never play over the song
   const s = current.song;
   try {
-    const r = await fetch('/api/lyrics?' + new URLSearchParams({ title: s.title, artist: s.artist, duration: s.duration }));
+    const r = await fetch('/api/lyrics?' + new URLSearchParams({ title: s.title, artist: s.artist, duration: s.duration, v: pvid() }));
     const d = await r.json(); if (!r.ok) throw new Error(d.error);
     lines = parseLrc(d.lrc); if (!lines.length) throw new Error('no timed lyrics found');
     lyricDur = d.lyricDuration || 0; lyricId = d.id || null;
     const cs = calcScale(); autoScale = cs.scale; warn = cs.warn;
+    if (d.source === 'captions') warn += ' No timed lyrics were found, so the video’s own captions are used. They match this video but can be rough.';
   } catch (e) {
     // No timed lyrics (none exist, or the lyrics service is down): the song still plays, just without the moving words.
     lines = []; lyricDur = 0; lyricId = null; autoScale = 1; warn = '';

@@ -2,3 +2,4 @@ ytmusicapi
 pykakasi
 pypinyin
 unidecode
+yt-dlp
