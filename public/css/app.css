@@ -150,3 +150,9 @@ body:not(.instage) #upNext{display:none}
 #appDl a:hover{filter:brightness(1.12)}
 #appDl button{width:30px;height:30px;padding:0;border-radius:50%;line-height:1;font-size:18px;display:grid;place-items:center}
 @media (max-width:700px){#appDl{right:10px;bottom:10px}}
+/* Video lyrics (karaoke tracks): show the karaoke video itself, whose burned-in words are always in sync */
+body.vidlyr .ytcover{display:none}
+body.vidlyr:not(.fs) #ytwrap{aspect-ratio:16/9;min-height:0}
+#ytwrap:fullscreen{width:100vw;height:100vh;aspect-ratio:auto;max-width:none;border:0;border-radius:0}
+#ytwrap:-webkit-full-screen{width:100vw;height:100vh;aspect-ratio:auto;max-width:none;border:0;border-radius:0}
+body.fs #vidBtns{display:none!important}

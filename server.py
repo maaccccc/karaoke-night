@@ -266,6 +266,14 @@ def lyric_versions(title, artist, duration):
     return [{'id': x['id'], 'title': x.get('trackName') or '', 'artist': x.get('artistName') or '',
              'duration': x.get('duration') or 0, 'diff': (x.get('duration') or 0) - duration} for x in ranked[:8]]
 
+import concurrent.futures as _cf
+_cap_pool = _cf.ThreadPoolExecutor(max_workers=2)
+def captions_quick(vid, manual=False, wait=3.5):
+    """captions_lrc with a time limit, so a slow lookup cannot hold up the start of a song. A lookup that runs over keeps going in the
+    background and is saved, so the next play of that track has it at once."""
+    try: return _cap_pool.submit(captions_lrc, vid, manual).result(timeout=wait)
+    except Exception: return '', 0, None
+
 # ---- backup lyrics: the playing video's OWN captions (yt-dlp, metadata only). Only used when LRCLIB has nothing (or is down).
 # Captions are timed to that exact video, so they line up with no shift; the catch is that many karaoke uploads have none and
 # automatic captions of music can be rough. Saved in lyrics_cache.json like LRCLIB lyrics.
@@ -274,12 +282,14 @@ def _lrc_stamp(ms):
     s = max(0, ms) / 1000.0
     return '[%02d:%05.2f]' % (int(s // 60), s % 60)
 
-def _pick_caption(info):
-    """(language, formats, is_automatic): uploaded subtitles first (English if there is one), else the original-language automatic captions."""
+def _pick_caption(info, manual=False):
+    """(language, formats, is_automatic): uploaded subtitles first (English if there is one), else the original-language automatic captions.
+    manual=True only accepts uploaded subtitles (automatic captions of an instrumental track would be guesses)."""
     subs = {k: v for k, v in (info.get('subtitles') or {}).items() if k != 'live_chat' and v}
     if subs:
         key = next((k for k in subs if k == 'en' or k.startswith('en-')), None) or next(iter(subs))
         return key, subs[key], False
+    if manual: return None, None, False
     auto = {k: v for k, v in (info.get('automatic_captions') or {}).items() if v}
     key = next((k for k in auto if k.endswith('-orig')), None) or ('en' if 'en' in auto else None)
     return (key, auto[key], True) if key else (None, None, True)
@@ -296,19 +306,20 @@ def _json3_to_lrc(data):
     lines.sort(key=lambda x: x[0])
     return '\n'.join(_lrc_stamp(t) + x for t, x in lines) if len(lines) >= 4 else ''
 
-def captions_lrc(vid):
-    """(lrc, video length, None) built from the video's captions, or ('', 0, None) when there are none or yt-dlp is missing."""
+def captions_lrc(vid, manual=False):
+    """(lrc, video length, None) built from the video's captions, or ('', 0, None) when there are none or yt-dlp is missing.
+    manual=True (used for karaoke tracks) only takes uploaded subtitles, never automatic captions; those are kept under their own key."""
     if not yt_dlp or not re.fullmatch(r'[A-Za-z0-9_-]{6,20}', vid or ''): return '', 0, None
-    k = ('yt', vid, 0)
+    k = ('ytsub' if manual else 'yt', vid, 0); ck = (vid, manual)
     with _lyr_lock: dh = LYR_DISK.get(_dk(k))
     if dh: return dh[0], dh[1], None
-    if time.time() - CAP.get(vid, 0) < 600: return '', 0, None
+    if time.time() - CAP.get(ck, 0) < (6 * 3600 if manual else 600): return '', 0, None     # nothing there: do not ask again for a while
     lrc, dur = '', 0
     try:
         with _ydl_sem, _ydl() as ydl:
             info = ydl.extract_info('https://www.youtube.com/watch?v=' + vid, download=False) or {}
         dur = int(info.get('duration') or 0)
-        _lang, fmts, _auto = _pick_caption(info)
+        _lang, fmts, _auto = _pick_caption(info, manual)
         f = next((x for x in fmts or [] if x.get('ext') == 'json3' and x.get('url')), None)
         if f:
             req = urllib.request.Request(f['url'], headers={'User-Agent': UA})
@@ -318,7 +329,7 @@ def captions_lrc(vid):
         print('[captions] %s failed: %s' % (vid, str(e)[:160]), flush=True)
         return '', 0, None                                  # a failure is not remembered: try again next time
     if not lrc:
-        CAP[vid] = time.time()
+        CAP[ck] = time.time()
         return '', 0, None
     with _lyr_lock: LYR_DISK[_dk(k)] = [lrc, dur, None, time.time()]
     _disk_save_soon()
@@ -404,12 +415,17 @@ def rank_karaoke(results, title, artist, refs, why=None):
         if refs and diff > KARA_MAX_DIFF: no(t, 'length differs by %d s' % diff); continue   # a different arrangement or an extended mix: it could never line up
         trusted = any(c in chan.lower() for c in KARA_CHANNELS)
         am = _has_name(a if len(a) >= 4 else araw, t) or _has_name(a if len(a) >= 4 else araw, chan)
+        # An OFFICIAL instrumental (the artist's own channel or an "Artist - Topic" upload, "instrumental" but not "karaoke") is the same
+        # master without the vocals, so its timing is the original's. A re-recorded karaoke version can differ in tempo and breaks.
+        official = bool(not trusted and re.search(r'instrumental', t, re.I) and not re.search(r'karaoke', t, re.I)
+                        and (_has_name(a if len(a) >= 4 else araw, chan) or chan.lower().endswith('topic')))
         if not am and not trusted:
             if not latin: no(t, 'cannot confirm the artist, and the title is in another script'); continue
             if refs and diff > KARA_SURE_DIFF: no(t, 'artist not named and length is %d s off (needs <= %d s)' % (diff, KARA_SURE_DIFF)); continue
         seen.add(vid)
-        out.append(((_fit(diff), not am, not trusted, diff), {
-            'videoId': vid, 'title': t[:200], 'channel': chan[:80], 'duration': dur, 'diff': round(diff, 1), 'fit': KARA_FIT[_fit(diff)]}))
+        out.append(((_fit(diff), not official, not am, not trusted, diff), {
+            'videoId': vid, 'title': t[:200], 'channel': chan[:80], 'duration': dur, 'diff': round(diff, 1), 'fit': KARA_FIT[_fit(diff)],
+            'official': official}))
     out.sort(key=lambda x: x[0])
     return [x[1] for x in out]
 
@@ -439,6 +455,33 @@ def find_karaoke(title, artist, duration, fresh=False, why=None):
     found = rank_karaoke(res, title, artist, refs, why)[:5]
     if errors < len(tried): KARA[k] = (found, time.time())     # do not remember an answer that only came from failed searches
     return found
+
+KVL = {}      # (title, artist, song length, karaoke length) -> (picked lyrics or None, time)
+def pick_for_karaoke(title, artist, duration, kd, vid, default):
+    """LRCLIB often has several versions of a song (album, single, radio edit) and a karaoke track usually follows one of them.
+    default = (lrc, length, id) timed against the ORIGINAL song's length. If another version of the same song by the same artist is
+    within 3 s of the KARAOKE track's length and clearly closer than the default, use that one. Returns the default when there is no
+    better version, when the default already lines up (within 2 s), or when someone already saved a timing fix for this track with the
+    default lyrics (switching would throw that fix away)."""
+    lrc, ld, lid = default
+    if kd <= 0 or not lrc or (ld and abs(ld - kd) <= 2): return default
+    if timing_get(vid, lid): return default
+    k = (title, artist, int(duration or 0), int(kd))
+    hit = KVL.get(k)
+    if hit and time.time() - hit[1] < (LYR_TTL if hit[0] else 600): return hit[0] or default
+    best = None
+    try:
+        ranked, key = candidates(title, artist, duration)
+        for x in ranked:
+            if key(x)[0] or key(x)[1]: continue            # the title AND the artist must match: not a cover or another song
+            d = abs((x.get('duration') or 0) - kd)
+            if d <= 3 and d + 0.5 < abs((ld or 0) - kd) and (best is None or d < best[0]): best = (d, x)
+    except Exception as e:
+        print('[lyrics] version pick failed:', str(e)[:120], flush=True)
+    res = (best[1]['syncedLyrics'], best[1].get('duration') or 0, best[1].get('id')) if best else None
+    if len(KVL) > 300: KVL.clear()
+    KVL[k] = (res, time.time())
+    return res or default
 
 # ---- lyric timing fixes, shared. The lyrics are timed to the original recording, so a karaoke track usually needs a shift.
 # Once anyone fixes it (Mark button / Sooner / Later), the fix is kept here per playing video + lyrics version and used for everybody, every time.
@@ -1796,6 +1839,9 @@ class Handler(BaseHTTPRequestHandler):
                 if g('id').isdigit():
                     d = lr_json('https://lrclib.net/api/get/' + g('id')) or {}
                     return self.send_json(200, {'lrc': d.get('syncedLyrics') or '', 'lyricDuration': d.get('duration') or 0, 'id': d.get('id')})
+                if g('kd') and g('v'):          # a karaoke track with uploaded subtitles: they are timed to THIS video, so they beat any lyrics file
+                    clrc, cld, cid = captions_quick(g('v'), True)
+                    if clrc: return self.send_json(200, {'lrc': clrc, 'lyricDuration': cld, 'id': cid, 'source': 'karaoke-captions'})
                 busy = False
                 try:
                     lrc, ld, lid = synced_lyrics(g('title'), g('artist'), float(g('duration') or 0))
@@ -1803,6 +1849,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not g('v'): raise
                     lrc, ld, lid, busy = '', 0, None, True
                 src = 'lrclib'
+                if lrc and g('kd'):
+                    lrc, ld, lid = pick_for_karaoke(g('title'), g('artist'), float(g('duration') or 0), float(g('kd') or 0), g('v'), (lrc, ld, lid))
                 if not lrc and g('v'):          # LRCLIB has nothing (or is down): try the playing video's own captions
                     lrc, ld, lid = captions_lrc(g('v'))
                     src = 'captions'

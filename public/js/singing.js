@@ -26,6 +26,16 @@ function fillLine(n, pv) {
 // plays can be a karaoke track (current.song.kv). Saved timing is kept per PLAYING video, so a karaoke track never inherits
 // (or overwrites) the shift you fixed for the original recording.
 const pvid = () => (current.song.kv && current.song.kv.videoId) || current.song.videoId;
+// Video lyrics: most karaoke uploads have the words burned into the video, and those are always in sync. The app normally hides that video
+// behind a cover (the lyrics on screen come from LRCLIB); this shows the video itself. This device only, remembered in this browser.
+const vidLyrOn = () => { try { return localStorage.getItem('karaokeVidLyr') === '1'; } catch (e) { return false; } };
+function setVidLyr(on) {
+  document.body.classList.toggle('vidlyr', !!on);
+  const b = $('#vidLyr'); if (b) { b.textContent = on ? '🎤 Show cover instead' : '🎬 Show video lyrics'; b.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+}
+$('#vidLyr').onclick = () => { const on = !document.body.classList.contains('vidlyr'); try { localStorage.setItem('karaokeVidLyr', on ? '1' : '0'); } catch (e) {} setVidLyr(on); };
+$('#vidFs').onclick = () => { setVidLyr(true); const w = $('#ytwrap'), f = w.requestFullscreen || w.webkitRequestFullscreen; if (f) { try { f.call(w); } catch (e) {} } };
+if (!(document.fullscreenEnabled || document.webkitFullscreenEnabled)) $('#vidFs').style.display = 'none';      // e.g. iPhone: no fullscreen for a page element
 const playDur = () => (current.song.kv && current.song.kv.duration) || current.song.duration;
 function calcScale() {      // -> { scale, warn } for the video that will play
   const pd = playDur(); let sc = 1, w = '';
@@ -53,11 +63,12 @@ async function loadAndRun() {
   stopPreview();      // a search preview must never play over the song
   const s = current.song;
   try {
-    const r = await fetch('/api/lyrics?' + new URLSearchParams({ title: s.title, artist: s.artist, duration: s.duration, v: pvid() }));
+    const r = await fetch('/api/lyrics?' + new URLSearchParams({ title: s.title, artist: s.artist, duration: s.duration, v: pvid(), kd: (current.song.kv && current.song.kv.duration) || '' }));
     const d = await r.json(); if (!r.ok) throw new Error(d.error);
     lines = parseLrc(d.lrc); if (!lines.length) throw new Error('no timed lyrics found');
     lyricDur = d.lyricDuration || 0; lyricId = d.id || null;
     const cs = calcScale(); autoScale = cs.scale; warn = cs.warn;
+    if (d.source === 'karaoke-captions') warn += ' These lyrics come from the karaoke video’s own subtitles, so they should match it exactly.';
     if (d.source === 'captions') warn += ' No timed lyrics were found, so the video’s own captions are used. They match this video but can be rough.';
   } catch (e) {
     // No timed lyrics (none exist, or the lyrics service is down): the song still plays, just without the moving words.
@@ -299,6 +310,7 @@ async function runSong() {
 
   const wrap = $('#ytwrap'); wrap.textContent = '';
   const card = $('#ytcard'); card.classList.add('show');
+  $('#vidBtns').style.display = current.song.kv ? 'flex' : 'none'; setVidLyr(!!current.song.kv && vidLyrOn());     // video-lyrics buttons: karaoke tracks only
   (matchMedia('(min-width:1000px)').matches ? $('#sideSlot').parentNode.insertBefore(card, $('#sideSlot')) : $('#ytslot').appendChild(card));
   await loadYT();
   if (player) { try { player.destroy(); } catch (e) {} }
